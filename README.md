@@ -1,6 +1,6 @@
-# 表达规范和做产品
+# Codex 技能集
 
-两项可以单独安装、也可以搭配使用的中文 Codex 技能。
+按任务选择需要的中文 Codex 技能。每项技能都可以独立安装，也可以搭配使用。
 
 | 技能 | 什么时候用 |
 | --- | --- |
@@ -12,7 +12,7 @@
 在 Codex 中输入下面这句话。只需要一项时，在指令中保留对应的目录即可。
 
 ```text
-请用 $skill-installer 从 https://github.com/junyi0906/expression-and-product-skills 安装 skills/audience-facing-copy 和 skills/product-design-review。
+请用 $skill-installer 从 https://github.com/junyi0906/codex-skills 安装 skills/audience-facing-copy 和 skills/product-design-review。
 ```
 
 ## 使用示例
@@ -24,4 +24,7 @@ $product-design-review 客服希望给订单加一个「撤回」按钮。根据
 
 ## 来源与许可
 
-两项技能各自保留了上游来源、版本及相应的许可说明。见[表达规范的来源与许可](skills/audience-facing-copy/LICENSE-xdstack.txt)和[做产品的来源与许可](skills/product-design-review/SOURCES.txt)。
+各项技能的来源与许可说明随技能保存在对应目录中。
+
+- [表达规范的来源与许可](skills/audience-facing-copy/LICENSE-xdstack.txt)
+- [做产品的来源与许可](skills/product-design-review/SOURCES.txt)
