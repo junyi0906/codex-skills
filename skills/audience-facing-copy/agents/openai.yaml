@@ -1,0 +1,6 @@
+interface:
+  display_name: "表达规范"
+  short_description: "撰写和审阅界面文案、业务说明与文章，讲清事实和关系，保留作者的语气"
+
+policy:
+  allow_implicit_invocation: true

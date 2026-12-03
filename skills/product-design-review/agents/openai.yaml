@@ -1,0 +1,6 @@
+interface:
+  display_name: "做产品"
+  short_description: "梳理用户任务与产品定位，设计业务流程、权益和指标，评审方案并给出验收办法"
+
+policy:
+  allow_implicit_invocation: true

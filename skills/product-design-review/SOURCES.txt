@@ -1,0 +1,37 @@
+做产品 · 方法来源
+
+本技能将以下产品和设计判断改写为跨项目可使用的规则，文中案例自拟。
+
+XD（web3nomad），xdstack，《做产品》与《写代码》的设计章节。用于产品定位、用户当下的决定、命名与规则归属、组件复用、单位经济与可验证的指标。
+https://github.com/web3nomad/xdstack/blob/01e51186de9bdb929b0eab1c009fad0441198dec/working-with-me/做产品.md
+https://github.com/web3nomad/xdstack/blob/01e51186de9bdb929b0eab1c009fad0441198dec/working-with-me/写代码.md
+
+XD（web3nomad），speak-plainly。用于界定角色与动作、按可观察的断点描述问题、把待决定事项写到足以作出选择。
+https://github.com/web3nomad/speak-plainly/blob/99ede3e9397682e963dda564277ac25431a7a2d4/SKILL.md
+
+视觉素材按用途选择表现形式的思路参考 atypica 的视觉指南及其两个专题。产品技能中的简报方法和示例为独立表述。以下 MIT 声明对应上面两个 XD 仓库。
+https://github.com/atypica-ai/atypica-visual-style-skill/blob/073193d22219666666d2e6968b01bd734ff88d39/SKILL.md
+https://github.com/atypica-ai/atypica-visual-style-skill/blob/073193d22219666666d2e6968b01bd734ff88d39/editorial.md
+https://github.com/atypica-ai/atypica-visual-style-skill/blob/073193d22219666666d2e6968b01bd734ff88d39/documentary.md
+
+MIT License
+
+Copyright (c) 2026 XD (web3nomad)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
