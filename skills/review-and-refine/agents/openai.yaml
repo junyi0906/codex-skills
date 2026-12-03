@@ -1,0 +1,3 @@
+interface:
+  display_name: "交付自审"
+  short_description: "从使用者的实际任务验收成品，保留已做好之处，修复问题并复验到可以交付"
