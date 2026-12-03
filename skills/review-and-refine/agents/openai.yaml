@@ -1,3 +1,3 @@
 interface:
   display_name: "交付自审"
-  short_description: "按使用任务验收功能和设计效果，对照修改前后的成品，修复差距并复查已认可的部分"
+  short_description: "文章、界面和演示稿等成品交付前，先请用户选轮数，再按实际效果修复与复验"
