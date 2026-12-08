@@ -5,22 +5,39 @@
 例如  预期文件为 {"经办人各自收到的通知数":[1,1],"审批前通知数":0}
       实测文件为 {"经办人各自收到的通知数":[2,0],"审批前通知数":0}
 先按原始要求独立确定预期，再从成品或实际记录提取同名各项。列表按顺序比较。
-未取到的结果用 null 或省略。空对象、空白字符串也视为缺值。确认没有记录时，
-可比对条数 0 或空列表 []。脚本不能判断依据是否独立、事实含义和验收范围是否充分。
+未取到的结果用 null 或省略。空对象、空白或仅含零宽格式符的字符串也视为缺值。
+字段名须有内容。文字中的格式符原样比较。确认没有记录时可比对条数 0 或空列表 []。
+脚本不能判断依据是否独立、事实含义和验收范围是否充分，也不能替代实际渲染。
 退出码  0 全部相符，1 有差异或漏项，2 文件或数据格式无效。
 """
 
 import argparse
 import json
 import sys
+import unicodedata
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+
+
+def has_content(text):
+    """只判空，不改写原文。保留有内容的组合表情、异体字和语言连接符。"""
+    for char in text:
+        if char.isspace() or unicodedata.category(char) in {"Cc", "Cf"}:
+            continue
+        # 部分填充符、组合字素连接符和变体选择符不属于格式控制字符。
+        if char in "\u034f\u115f\u1160\u2800\u3164\uffa0":
+            continue
+        if ("\u180b" <= char <= "\u180f" or "\ufe00" <= char <= "\ufe0f"
+                or "\U000e0100" <= char <= "\U000e01ef"):
+            continue
+        return True
+    return False
 
 
 def unique_object(pairs):
     obj = {}
     for key, value in pairs:
-        if not key.strip() or key in obj:
+        if not has_content(key) or key in obj:
             raise ValueError("检查名称或字段为空或重复")
         obj[key] = value
     return obj
@@ -51,7 +68,7 @@ def load(path):
 
 def matches(a, b):
     # Python 中 True == 1，不能让“已发出”替代实际发送数。
-    if a is None or type(a) is not type(b) or (isinstance(a, str) and not a.strip()):
+    if a is None or type(a) is not type(b) or (isinstance(a, str) and not has_content(a)):
         return False
     if isinstance(a, dict):
         return bool(a) and a.keys() == b.keys() and all(matches(a[k], b[k]) for k in a)

@@ -1,3 +1,3 @@
 interface:
   display_name: "交付自审"
-  short_description: "先请用户选轮数，按原始需求验成品，用反例查漏检，修复后复验并说明未验项"
+  short_description: "先选自审轮数，核验实际结果与设计效果。没发现问题也换情形复核，交付时列出关键证据"
