@@ -15,6 +15,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from artifact_checks import Invalid, digest, fingerprint, fingerprints, require, validate
+from review_intent import interpret
 
 HOME = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
 ROOT = HOME / "review-and-refine" / "runs"
@@ -22,7 +23,7 @@ DAY = 86400
 PROMPT = "UserPromptSubmit"
 GUIDE = Path(__file__).resolve().parents[1] / "references" / "automatic-review.md"
 ASK = "本次尚未选定自审轮数。请先询问 0 到 5 轮，等待用户答复，不要默认或代选。"
-NUMBER = dict(zip("零一二三四五", range(6)), **{"两": 2})
+
 
 
 def sha(text):
@@ -35,53 +36,11 @@ def receipt_code(file_digests):
 
 
 def choice(prompt, waiting=False):
-    """Interpret only explicit choices, never the option list in a question."""
-    p = prompt.strip()
-    if p.startswith("<send_user_message_question_reply>"):
-        try:
-            data = json.loads(p.split(">", 1)[1].rsplit("<", 1)[0])
-            answers = [s["answer"] for s in data if "自审" in s["question"] and "轮" in s["question"]
-                       and isinstance(s.get("answer"), str)]
-            return choice(answers[0], True) if len(answers) == 1 else None
-        except (TypeError, KeyError, ValueError, IndexError):
-            return None
-    if re.search(r"[?？]|(?:几|多少)轮|(?:待定|未定|没决定|不确定|是否|尚未选择)|"
-                 r"(?:以前|之前|上次|上回|上一|原来|举例|例如|假设|如果|默认).{0,30}自审|"
-                 r"(?:不|别|取消|禁止|不能|请勿)(?:要|再)?(?:跳过|不做|不用|无需|不必)自审|"
-                 r"[0-9零一二三四五]\s*(?:至|到|或|~|[-–—])\s*[0-9零一二三四五]\s*轮", p):
-        return None
-    if len(re.findall(r"[0-9零一二两三四五六七八九十]+\s*轮", p)) > 1:
-        return None
-    if re.search(r"(?:^|[\s，。！、,;；]|本次|这次|请)(?:不用|无需|不要|跳过|不做|不必)(?:本次|这次|自动)?自审", p):
-        if re.search(r"[1-9一二两三四五六七八九十]\s*轮", p):
-            return None
-        return 0
-    digit = r"([0-5零一二两三四五])"
-    if waiting:
-        match = re.fullmatch(r"(?:选|最多|就)?\s*" + digit + r"\s*(?:轮|次)?(?:[，, ]*跳过自审)?[。！]?", p)
-        if match:
-            return NUMBER.get(match[1], int(match[1]) if match[1].isdigit() else None)
-    values = re.findall(r"(?:自审(?:上限|最多|不超过|为|跑|选|做)?|(?:最多|本次|这次)自审)\s*[:：]?\s*"
-                        + digit + r"\s*轮", p)
-    if not values and (waiting or deliverable(p)):
-        values = re.findall(r"(?:^|[，,。；;]\s*)(?:这次|本次)?最多\s*" + digit + r"\s*轮[。！! ]*$", p)
-    if len(values) == 1:
-        return int(values[0]) if values[0].isdigit() else NUMBER[values[0]]
-    return None
+    return interpret(prompt, waiting).limit
 
 
-def deliverable(p):
-    if re.search(r"只(?:读|看|评审|给意见|检查|解释)|不要改|不修改|什么意思|如何使用|有什么区别|"
-                 r"^(?:请问|为什么|有没有|如何|怎么|请?解释|请?介绍|能否说明)|(?:是什么意思|怎么样|吗)[？?]?$", p.strip()):
-        return False
-    return bool(re.search(
-        r"\$review-and-refine|(?:写|做|改|整理|优化|实现|设计|制作|开发|修复|生成|更新|新建|创建|调整|润色|给我|"
-        r"重写|完善|帮我出|补充|导出|重构|重排|搭建|美化).{0,60}"
-        r"(?:文章|文稿|界面|页面|原型|文案|方案|报告|表格|产品|网页|应用|系统|脚本|技能|工具|功能|程序|"
-        r"代码|文档|通知|公告|邮件|幻灯片|演示稿|稿件|新稿|文件|网站|海报|图表|简历|PPT|skill|html|pdf|docx)|"
-        r"(?:文章|界面|页面|功能|公告|通知|代码|文档|PPT|skill).{0,16}(?:改好|修好|改一下|调整一下|重新做)|"
-        r"(?:write|create|build|fix|implement|edit|update|design)\b.{0,60}"
-        r"\b(?:page|app|document|report|article|feature|skill|deck|website|script|file)\b", p, re.I))
+def deliverable(prompt):
+    return interpret(prompt).requested
 
 
 def private_dir(p):
@@ -140,14 +99,15 @@ def start(folder, s, event):
     if s.get("turn") == turn and s.get("status") not in ("waiting", "idle"):
         return {}
     waiting = s.get("status") == "waiting" and time.time() - s["start"] < DAY
-    limit = choice(text, waiting)
-    if waiting and limit is not None and not deliverable(text):
-        s.update(turn=turn, limit=limit, status="ready" if limit else "skipped", retry=0)
-    elif deliverable(text) or (limit is not None and "自审" in text
-                               and not re.search(r"只给意见|不要改|只读|不修改|怎么用", text)):
+    request = interpret(text, waiting)
+    limit = request.limit
+    if waiting and request.answer:
+        s.update(turn=turn, limit=limit, status="ready" if limit else "skipped", retry=0,
+                 require_peer=s.get("require_peer", False) or request.peer)
+    elif request.requested:
         s.clear()
         s.update(task=secrets.token_hex(10), turn=turn, start=int(time.time()),
-                 limit=limit, round=0, retry=0, require_peer=bool(re.search(r"请独立审查|需要独立评审|必须盲审", text)),
+                 limit=limit, round=0, retry=0, require_peer=request.peer,
                  status="waiting" if limit is None
                  else ("ready" if limit else "skipped"))
     else:
@@ -279,7 +239,7 @@ def hook(event):
     if name not in (PROMPT, "SubagentStop", "Stop") or not session:
         return {}
     if not (ROOT / sha(session) / "current.json").exists():
-        if name != PROMPT or not (deliverable(event.get("prompt", "")) or "自审" in event.get("prompt", "")):
+        if name != PROMPT or not deliverable(event.get("prompt", "")):
             return {}
     with locked(session) as (folder, state):
         return {PROMPT: start, "SubagentStop": peer_result, "Stop": stop}[name](folder, state, event)
