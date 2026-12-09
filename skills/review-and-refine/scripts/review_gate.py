@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from artifact_checks import Invalid, digest, fingerprint, fingerprints, require, validate
 from review_intent import Request, interpret
 from review_questions import check_answers, questions
+from review_turn import current
 
 HOME = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
 ROOT = HOME / "review-and-refine" / "runs"
@@ -85,6 +86,8 @@ def record(folder, state, what):
     row.update(event=what, time=int(time.time()))
     with (folder / "events.jsonl").open("a", encoding="utf-8") as fp:
         fp.write(json.dumps(row, ensure_ascii=False) + "\n")
+    if state.get("receipt") and what in ("measured", "independent-review", "closed", "incomplete"):
+        save(Path(state["receipt"]), summary(state))
 
 
 def context(s, extra=""):
@@ -96,9 +99,9 @@ def context(s, extra=""):
             "additionalContext": "交付自审。%s 交付前按 %s 运行本机检查。仅操作获准成品。" % (msg, GUIDE)}}
 
 
-def new_task(folder, s, turn, request):
+def new_task(folder, s, turn, request, origin="prompt_hook"):
     s.clear()
-    s.update(task=secrets.token_hex(10), turn=turn, start=int(time.time()),
+    s.update(task=secrets.token_hex(10), turn=turn, seen_turn=turn, origin=origin, start=int(time.time()),
              limit=request.limit, round=0, retry=0, require_peer=request.peer,
              require_questions=request.questions,
              status="waiting" if request.limit is None else ("ready" if request.limit else "skipped"))
@@ -172,6 +175,10 @@ def resolve_reply(folder, s):
         if not path.is_relative_to(HOME / "sessions") or not path.is_file():
             return
         with path.open("rb") as fp:
+            # Current desktop recordings have a session header. Their budget reply must match
+            # the question actually asked in the same turn, even in a very long conversation.
+            if not clarifying and b'"session_meta"' in fp.readline():
+                return
             offset = s.get("scope_offset", 0) if clarifying else 0
             begin = max(offset, path.stat().st_size - 4_000_000, 0)
             fp.seek(begin)
@@ -211,6 +218,46 @@ def resolve_reply(folder, s):
                     break
     except (OSError, TypeError, AttributeError):
         return
+
+
+def sync_current(folder, s, session, *, event=None, recover=False):
+    """Bind only a live, host-recorded turn. Recovery accepts no caller-supplied ID or budget."""
+    event = event or {}
+    hint = event.get("transcript_path") or s.get("seen_transcript") or s.get("transcript")
+    waiting_turn = s.get("turn") if s.get("status") == "waiting" and time.time() - s["start"] < DAY else None
+    view = current(HOME, session, hint, waiting_turn)
+    if not view or not view.active or (event.get("turn_id") and event["turn_id"] != view.id):
+        return view
+    if s.get("status") == "clarifying":
+        return view
+    if s.get("turn") == view.id or view.continues_waiting:
+        if s.get("status") == "waiting" and view.choice is not None:
+            s.update(turn=view.id, seen_turn=view.id, limit=view.choice, status="ready" if view.choice else "skipped", retry=0)
+            record(folder, s, "user-reply")
+        return view
+    # A missed trigger in an already running turn is repaired from the user's own request.
+    # Ordinary status queries only adopt a turn that the live hook has observed.
+    if not (event.get("turn_id") == view.id or s.get("seen_turn") == view.id or recover):
+        return view
+    request = view.request
+    if not request.requested and view.choice is None:
+        return view
+    request = Request(True, view.choice if view.choice is not None else request.limit,
+                      False, request.peer, request.questions or view.diagram_question)
+    source = "current_turn_recovery" if recover else ("desktop_reply" if view.choice is not None else "prompt_hook")
+    new_task(folder, s, view.id, request, source)
+    s.update(transcript=str(view.path), seen_turn=view.id, seen_transcript=str(view.path))
+    return view
+
+
+def observed_now(s, view):
+    # An outstanding purpose question remains visible across side questions. Checks are
+    # explicitly blocked while it is outstanding; it cannot be used as an acceptance.
+    if s.get("status") == "clarifying":
+        return True
+    if not view:
+        return bool(s.get("turn") and s.get("turn") == s.get("seen_turn"))
+    return s.get("turn") == view.id
 
 
 def scope_command(folder, s, args):
@@ -332,10 +379,27 @@ def hook(event):
     if name not in (PROMPT, "SubagentStop", "Stop") or not session:
         return {}
     if not (ROOT / sha(session) / "current.json").exists():
-        if name != PROMPT or not deliverable(event.get("prompt", "")):
+        if name == "SubagentStop" or (not event.get("transcript_path") and
+                                     (name != PROMPT or not deliverable(event.get("prompt", "")))):
             return {}
     with locked(session) as (folder, state):
-        return {PROMPT: start, "SubagentStop": peer_result, "Stop": stop}[name](folder, state, event)
+        if name == PROMPT:
+            text = event.get("prompt", "")
+            structured = isinstance(text, str) and text.lstrip().startswith("<send_user_message_question_reply>") and "questionItemId" in text
+            result = {} if structured and state.get("status") != "clarifying" else start(folder, state, event)
+            if event.get("turn_id") and (event.get("transcript_path") or state.get("task") or state.get("seen_transcript")):
+                state["seen_turn"] = event["turn_id"]
+                if event.get("transcript_path"):
+                    state["seen_transcript"] = event["transcript_path"]
+            if structured and state.get("status") != "clarifying":
+                sync_current(folder, state, session, event=event)
+                if state.get("turn") == event.get("turn_id") and state.get("status") == "ready":
+                    result = context(state)
+            return result
+        if name == "Stop":
+            sync_current(folder, state, session, event=event)
+            return stop(folder, state, event)
+        return peer_result(folder, state, event)
 
 
 def plan(args, *, peer=None):
@@ -358,8 +422,8 @@ def plan(args, *, peer=None):
 
 
 def summary(s):
-    result = {key: s[key] for key in ("task", "limit", "round", "phase", "retry", "status", "version", "require_peer",
-              "require_questions", "counts", "ticket", "stalled") if key in s}
+    result = {key: s[key] for key in ("task", "turn", "origin", "limit", "round", "phase", "retry", "status", "version", "require_peer",
+              "require_questions", "counts", "ticket", "stalled", "artifacts", "receipt") if key in s}
     if s.get("status") == "clarifying":
         result.update(reply_received=bool(s.get("scope_reply")), wait_requested=bool(s.get("scope_reply", {}).get("deferred")))
     return result
@@ -378,6 +442,8 @@ def inspect(session, args):
         rows, seals = questions(expected, targets)
         support += [expected, observed]
     with locked(session) as (folder, s):
+        view = sync_current(folder, s, session)
+        require(observed_now(s, view), "当前轮次没有这份验收任务，不能沿用前一项的选择或凭据")
         resolve_reply(folder, s)
         require(s and s.get("limit") and s["status"] not in ("closed", "incomplete"),
                 "尚未收到本任务的轮数选择、已跳过或已结束。请先查 status")
@@ -401,7 +467,7 @@ def inspect(session, args):
         attempt = secrets.token_hex(12)
         directory = private_dir(folder / s["task"] / attempt)
         s.update(plan=identity, question_seals=sorted(seals), attempt=attempt, phase="recheck" if args.recheck else "check",
-                 status="checking", ticket=None, peer=None, proof=None, counts=[], hashes={}, screens={},
+                 status="checking", ticket=None, peer=None, proof=None, counts=[], hashes={}, screens={}, receipt=None, artifacts={},
                  suite=str(suite) if suite else None,
                  tests=sorted(str(p) for p in suite.rglob("*.py")) if suite else [])
         record(folder, s, "begin")
@@ -442,6 +508,8 @@ def inspect(session, args):
         require(s.get("attempt") == attempt and s.get("status") == "checking", "任务已变化，旧证据不能复用")
         s.update(status="peer_pending" if args.peer else "verified", hashes=before,
                  version=stamp, screens=screens, chat=chat_hash, counts=facts,
+                 artifacts={str(p): before[str(p)] for p in files},
+                 receipt=str(directory / "receipt.json"),
                  ticket=attempt if args.peer else None,
                  review_code=receipt_code(target_hashes) if args.peer else None)
         record(folder, s, "measured")
@@ -454,6 +522,7 @@ def main():
     subs = parser.add_subparsers(dest="action", required=True)
     subs.add_parser("hook")
     subs.add_parser("status")
+    subs.add_parser("sync-current", help="从本聊天当前正在进行的真实委托或已答选择题恢复登记")
     clarify = subs.add_parser("clarify", help="登记将要问用户的用途问题，保留本次轮数")
     clarify.add_argument("question")
     resume = subs.add_parser("resume", help="接续已实际收到的自由文字答复")
@@ -485,12 +554,21 @@ def main():
         else:
             session = os.getenv("CODEX_THREAD_ID") or os.getenv("CODEX_SESSION_ID")
             require(session, "需要在当前 Codex 会话运行")
-            if args.action in ("status", "clarify", "resume"):
+            if args.action in ("status", "sync-current", "clarify", "resume"):
                 with locked(session) as (folder, s):
+                    if args.action == "sync-current":
+                        require(s.get("transcript") or s.get("seen_transcript"), "当前聊天缺少宿主记录的 Hook 绑定")
+                    view = sync_current(folder, s, session, recover=args.action == "sync-current")
                     resolve_reply(folder, s)
-                    if args.action == "status":
-                        result = summary(s) if s else {"status": "inactive"}
-                        if s.get("status") in ("verified", "closed") and not freshness(s):
+                    if args.action in ("status", "sync-current"):
+                        if args.action == "sync-current":
+                            require(view and view.active and s.get("turn") == view.id, "没有可恢复的当前委托或本轮已答的轮数问题")
+                        result = summary(s) if s.get("task") and observed_now(s, view) else {"status": "inactive"}
+                        if result["status"] == "inactive" and (view or s.get("task")):
+                            result["turn"] = view.id if view else s.get("seen_turn")
+                            if s.get("task"):
+                                result["previous_task"] = s["task"]
+                        if result["status"] in ("verified", "closed") and not freshness(s):
                             result["status"] = "stale"
                     else:
                         result = scope_command(folder, s, args)

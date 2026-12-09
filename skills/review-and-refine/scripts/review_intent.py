@@ -37,9 +37,19 @@ DIAGRAM = re.compile(r"(?:画|绘制|生成|制作|补画|重做|整理|设计|�
                      r"\b(?:draw|create|redraw)\b.{0,50}\b(?:mind map|flowchart|sequence diagram)\b")
 HANDOFF = re.compile(r"(?:据此|照图|按图|照着图|只看图).{0,12}(?:实现|开发|编码|编写|拆分)|"
                      r"(?:开发依据|工程交接|用于开发|供开发实施)")
+DIAGRAM_OBJECT = r"(?:架构(?:图)?|组件(?:关系|结构)|模块(?:关系|结构)|流程图|思维导图|时序图|脑图)"
+OBJECT_FIRST = re.compile(r"(?:把|将|请|需要|希望|得|要).{0,38}" + DIAGRAM_OBJECT
+                          + r".{0,14}(?:画出来|画成图|绘出来|绘成图|绘制出来|画清楚|分层画|逐层展开)")
+RUN_ON_OUTPUT = re.compile(r"(?:用|拿|对|把|将|给).{0,36}?"
+                           r"(?:图|终稿|成品|最终版|交付件|文档|报告|页面|原件|文件)"
+                           r"(?:来|再|重新|实际|实地|现场|完整|直接|从头|实|整套|跑个|\s){0,8}"
+                           r"(?:跑|测|验|核)(?:上|个|足)?\s*(" + COUNT + r")\s*" + UNIT
+                           + r"(?:验收|自检|复验)?(?:即可|就行|吧)?$")
 
 
 def draws_diagram(part):
+    if OBJECT_FIRST.search(part) and not re.search(r"(?:不用|无需|不要|不必|别|不需要).{0,28}(?:画|绘|展开)", part):
+        return True
     match = DIAGRAM.search(part)
     if not match or re.search(r"(?:不用|无需|不要|不必|别)(?:再|重新)?$", part[:match.start()]):
         return False
@@ -175,11 +185,20 @@ def interpret(prompt, waiting=False):
         if n is not None:
             return Request(limit=n, answer=True)
     parts = list(clauses(text))
+    # A spoken correction can name the architecture before the action. It is still a drawing task.
     diagram = any(draws_diagram(p) for p in parts)
     creation = diagram or any(CREATE.search(p) for p in parts)
     review = uncertain = peer = False
     options, caps = [], []
     for p in parts:
+        # A run explicitly requested on the deliverable belongs to the current review.
+        # A model/test job, its retry count, and a quoted or historical request do not.
+        run = RUN_ON_OUTPUT.search(p)
+        if (run and re.search(r"自[检审]|验收|复验|验证成品|核验(?:版本|文件)", text)
+                and not re.search(r"不要|不必|不用|无需|假设|示例", p)):
+            review = True
+            options.append(number(run[1]))
+            continue
         # A stand-alone count can finish an immediately preceding review instruction.
         if review and re.fullmatch(r"(?:或者|也可|还是|或|改成|换成)\s*" + COUNT + r"\s*" + UNIT + r".*", p):
             uncertain = True
