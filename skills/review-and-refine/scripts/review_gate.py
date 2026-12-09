@@ -15,7 +15,8 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from artifact_checks import Invalid, digest, fingerprint, fingerprints, require, validate
-from review_intent import interpret
+from review_intent import Request, interpret
+from review_questions import check_answers, questions
 
 HOME = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
 ROOT = HOME / "review-and-refine" / "runs"
@@ -86,16 +87,61 @@ def record(folder, state, what):
         fp.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
-def context(s):
+def context(s, extra=""):
     msg = ASK if s["limit"] is None else "本次用户选了最多 %d 轮。不要重复询问。" % s["limit"]
+    if s.get("require_questions"):
+        msg += "先按接手者要做的事提问，再从指定成品取证，检查时使用 --questions。"
+    msg += extra
     return {"hookSpecificOutput": {"hookEventName": PROMPT,
             "additionalContext": "交付自审。%s 交付前按 %s 运行本机检查。仅操作获准成品。" % (msg, GUIDE)}}
+
+
+def new_task(folder, s, turn, request):
+    s.clear()
+    s.update(task=secrets.token_hex(10), turn=turn, start=int(time.time()),
+             limit=request.limit, round=0, retry=0, require_peer=request.peer,
+             require_questions=request.questions,
+             status="waiting" if request.limit is None else ("ready" if request.limit else "skipped"))
+    record(folder, s, "selection")
+
+
+def scope_answer(text, question_id):
+    try:
+        data = json.loads(text.strip().split(">", 1)[1].rsplit("<", 1)[0])
+        return next((v["answer"].strip() for v in data if isinstance(v, dict)
+                     and isinstance(v.get("question"), str) and sha(v["question"].strip()) == question_id
+                     and isinstance(v.get("answer"), str) and v["answer"].strip()), "")
+    except (ValueError, IndexError, TypeError):
+        return ""
+
+
+def resume_scope(folder, s, turn):
+    s.update(turn=turn, status="stale" if s["round"] else "ready")
+    for key in ("scope_question", "scope_reply", "scope_offset", "scope_warned", "scope_active"):
+        s.pop(key, None)
+    record(folder, s, "scope-resumed")
+
+
+def pending_input(folder, s, text, turn):
+    if text.strip().startswith("<send_user_message_question_reply>"):
+        text = scope_answer(text, s["scope_question"])
+    if not text.strip() or text.lstrip().startswith("<environment_context>"):
+        return {}
+    request = interpret(text)
+    deferred = bool(re.search(r"(?:等|待)我.{0,16}(?:确认|定下|决定|答复|回复).{0,12}再(?:审|验|做|继续|交)|"
+                              r"^\s*(?:还没定|尚未确定|还没决定|待定|暂不决定)(?:[，。,!.！\s]|$)|"
+                              r"\b(?:not decided yet|wait for my confirmation)\b", text, re.I))
+    s["scope_reply"] = {"turn": turn, "request": request._asdict(), "deferred": deferred}
+    return context(s, "上一项用途问题在等答复。若这条已明确回答该问题，运行 resume 沿用原任务；"
+                   "若明确另有成品委托，运行 resume --new-task。普通插问可直接答。")
 
 
 def start(folder, s, event):
     text, turn = event.get("prompt", ""), event.get("turn_id")
     if not turn or not isinstance(text, str):
         return {}
+    if s.get("status") == "clarifying":
+        return pending_input(folder, s, text, turn)
     if s.get("turn") == turn and s.get("status") not in ("waiting", "idle"):
         return {}
     waiting = s.get("status") == "waiting" and time.time() - s["start"] < DAY
@@ -104,31 +150,32 @@ def start(folder, s, event):
     if waiting and request.answer:
         s.update(turn=turn, limit=limit, status="ready" if limit else "skipped", retry=0,
                  require_peer=s.get("require_peer", False) or request.peer)
+        record(folder, s, "selection")
     elif request.requested:
-        s.clear()
-        s.update(task=secrets.token_hex(10), turn=turn, start=int(time.time()),
-                 limit=limit, round=0, retry=0, require_peer=request.peer,
-                 status="waiting" if limit is None
-                 else ("ready" if limit else "skipped"))
+        new_task(folder, s, turn, request)
     else:
         return {}
     # Keep only the path to this session's own local transcript, if present.
     s["transcript"] = event.get("transcript_path")
-    record(folder, s, "selection")
     return {} if limit == 0 else context(s)
 
 
 def resolve_reply(folder, s):
     """Optional fallback for a desktop choice delivered as steering within the same turn."""
-    if s.get("status") != "waiting" or not s.get("transcript"):
+    clarifying = s.get("status") == "clarifying"
+    if not (clarifying or s.get("status") == "waiting") or not s.get("transcript"):
+        return
+    if clarifying and s.get("scope_reply", {}).get("turn", s["turn"]) != s["turn"]:
         return
     try:
         path = Path(s["transcript"]).resolve()
         if not path.is_relative_to(HOME / "sessions") or not path.is_file():
             return
         with path.open("rb") as fp:
-            fp.seek(max(0, path.stat().st_size - 4_000_000))
-            active = False
+            offset = s.get("scope_offset", 0) if clarifying else 0
+            begin = max(offset, path.stat().st_size - 4_000_000, 0)
+            fp.seek(begin)
+            active = bool(clarifying and begin == offset and s.get("scope_active", bool(offset)))
             for line in fp:
                 try:
                     item = json.loads(line)
@@ -138,6 +185,8 @@ def resolve_reply(folder, s):
                 if item.get("type") == "turn_context" or (item.get("type") == "event_msg"
                                                          and p.get("type") == "task_started"):
                     active = p.get("turn_id") == s["turn"]
+                if clarifying:
+                    s.update(scope_offset=fp.tell(), scope_active=active)
                 if not active:
                     continue
                 if item.get("type") == "event_msg" and p.get("type") == "user_message":
@@ -147,7 +196,13 @@ def resolve_reply(folder, s):
                                   if x.get("type") == "input_text")
                 else:
                     continue
-                if not isinstance(msg, str) or not msg.strip().startswith("<send_user_message_question_reply>"):
+                if not isinstance(msg, str):
+                    continue
+                if clarifying:
+                    if msg.strip().startswith("<send_user_message_question_reply>") or (offset and not msg.lstrip().startswith("<")):
+                        pending_input(folder, s, msg, s["turn"])
+                    continue
+                if not msg.strip().startswith("<send_user_message_question_reply>"):
                     continue
                 limit = choice(msg, True)
                 if limit is not None:
@@ -156,6 +211,33 @@ def resolve_reply(folder, s):
                     break
     except (OSError, TypeError, AttributeError):
         return
+
+
+def scope_command(folder, s, args):
+    if args.action == "clarify":
+        q = args.question.strip()
+        if s.get("status") == "clarifying" and s.get("scope_question") == sha(q):
+            return summary(s)
+        require(q and s.get("limit") and s["status"] in {"ready", "stale", "failed", "verified", "peer_pending"},
+                "只能在已选轮数、尚未结束的任务中登记一个具体问题")
+        path = Path(s["transcript"]).resolve() if s.get("transcript") else None
+        offset = path.stat().st_size if path and path.is_relative_to(HOME / "sessions") and path.is_file() else 0
+        s.update(status="clarifying", scope_question=sha(q), scope_offset=offset,
+                 scope_warned=False, ticket=None, attempt=None, proof=None, peer=None)
+        record(folder, s, "scope-question")
+        return summary(s)
+    candidate = s.get("scope_reply")
+    require(s.get("status") == "clarifying" and candidate, "尚无可接续的用户答复")
+    if args.new_task:
+        req = Request(**candidate["request"])
+        require(req.requested, "当前答复未识别为新的成品委托")
+        transcript = s.get("transcript")
+        new_task(folder, s, candidate["turn"], req)
+        s["transcript"] = transcript
+    else:
+        require(not candidate.get("deferred"), "用户要求等待确认，请保留待答状态")
+        resume_scope(folder, s, candidate["turn"])
+    return summary(s)
 
 
 def freshness(s):
@@ -190,9 +272,20 @@ def peer_result(folder, s, event):
 
 
 def stop(folder, s, event):
-    if not s or not event.get("turn_id") or s.get("turn") != event["turn_id"]:
+    turn = event.get("turn_id")
+    if not s or not turn:
         return {}
     resolve_reply(folder, s)
+    if s.get("status") == "clarifying":
+        if turn in (s.get("turn"), s.get("scope_reply", {}).get("turn")):
+            reply = event.get("last_assistant_message") or ""
+            if not s.get("scope_warned") and re.search(r"全部通过|整体通过|已通过验收|自审通过|已完成自审", reply):
+                s["scope_warned"] = True
+                return {"decision": "block", "reason": "关键用途尚待答复或接续，不能按已验收交付。"}
+            return {"systemMessage": "用途待确认，原任务和轮数已保留，当前交付未验收。"}
+        return {}
+    if s.get("turn") != turn:
+        return {}
     if s["status"] in ("skipped", "closed", "incomplete"):
         return {}
     reply = event.get("last_assistant_message") or ""
@@ -245,39 +338,57 @@ def hook(event):
         return {PROMPT: start, "SubagentStop": peer_result, "Stop": stop}[name](folder, state, event)
 
 
-def plan(args):
+def plan(args, *, peer=None):
     files = [Path(p).absolute() for p in args.files]
     require(bool(files) != args.chat, "请选择成品文件或 --chat 之一")
     require(len(set(files)) == len(files), "不可重复登记同一文件")
     pairs = [(Path(a).absolute(), Path(b).absolute()) for a, b in args.cases]
     suite = Path(args.suite).absolute() if args.suite else None
-    require(args.need or pairs or suite or args.peer, "请按原始要求指定 --need、--cases、--suite 或 --peer")
+    require(args.need or pairs or suite or args.peer or args.questions,
+            "请按原始要求指定 --need、--cases、--suite、--questions 或 --peer")
     evidence = [p for pair in pairs for p in pair]
     tests = sorted(suite.rglob("*.py")) if suite else []
     require(not suite or tests, "未找到测试代码")
     require(not set(files) & set(tests), "测试代码与成品请分开登记")
     fixed = fingerprints([a for a, _ in pairs] + tests)
-    spec = [list(map(str, files)), args.chat, args.peer, args.need, args.reject,
+    spec = [list(map(str, files)), args.chat, args.peer if peer is None else peer, args.need, args.reject,
             list(map(str, evidence)), str(suite), fixed]
     identity = sha(json.dumps(spec, sort_keys=True))
     return files, pairs, suite, evidence + tests, identity
 
 
 def summary(s):
-    return {key: s[key] for key in ("task", "limit", "round", "phase", "retry", "status", "version", "require_peer",
-            "counts", "ticket", "stalled") if key in s}
+    result = {key: s[key] for key in ("task", "limit", "round", "phase", "retry", "status", "version", "require_peer",
+              "require_questions", "counts", "ticket", "stalled") if key in s}
+    if s.get("status") == "clarifying":
+        result.update(reply_received=bool(s.get("scope_reply")), wait_requested=bool(s.get("scope_reply", {}).get("deferred")))
+    return result
 
 
 def inspect(session, args):
     files, pairs, suite, support, identity = plan(args)
     chat = sys.stdin.read().strip() if args.chat else None
+    targets = {"@chat"} if args.chat else {str(p.resolve()) for p in files}
+    rows, seals = {}, set()
+    if args.questions:
+        expected, observed = (Path(p).absolute() for p in args.questions)
+        require(not expected.samefile(observed)
+                and not any(p.samefile(f) for p in (expected, observed) for f in files),
+                "接手问题、实测与成品必须分开")
+        rows, seals = questions(expected, targets)
+        support += [expected, observed]
     with locked(session) as (folder, s):
         resolve_reply(folder, s)
         require(s and s.get("limit") and s["status"] not in ("closed", "incomplete"),
                 "尚未收到本任务的轮数选择、已跳过或已结束。请先查 status")
+        require(s["status"] != "clarifying", "用途待确认，请先取得并接续用户答复")
         require(not s.get("stalled"), "同一问题连续未改善，保留未通过结论")
         require(not s.get("require_peer") or args.peer, "本任务要求独立评审，需加入 --peer")
-        require(not s.get("plan") or s["plan"] == identity, "验收范围、预期或标准发生变化，不能沿用旧任务放宽条件")
+        require(not s.get("require_questions") or rows, "请用 --questions 核对接手者能从指定成品作出的决定")
+        require(set(s.get("question_seals", ())) <= seals, "新问题可以追加，原问题、目标成品和预期须保留")
+        if s.get("plan") and s["plan"] != identity:
+            require(args.peer and s["plan"] == plan(args, peer=False)[-1],
+                    "验收范围、预期或标准发生变化，不能沿用旧任务放宽条件")
         first = not s["round"]
         if first:
             require(not args.recheck and not args.next, "请先进行初查")
@@ -289,7 +400,7 @@ def inspect(session, args):
             s["round"] += 1
         attempt = secrets.token_hex(12)
         directory = private_dir(folder / s["task"] / attempt)
-        s.update(plan=identity, attempt=attempt, phase="recheck" if args.recheck else "check",
+        s.update(plan=identity, question_seals=sorted(seals), attempt=attempt, phase="recheck" if args.recheck else "check",
                  status="checking", ticket=None, peer=None, proof=None, counts=[], hashes={}, screens={},
                  suite=str(suite) if suite else None,
                  tests=sorted(str(p) for p in suite.rglob("*.py")) if suite else [])
@@ -304,6 +415,11 @@ def inspect(session, args):
                     "实测结果早于本次成品，请重新取得实测")
         dependencies = {}
         facts, images = validate(files, args.need, args.reject, pairs, suite, directory, chat, dependencies)
+        if rows:
+            require(questions(expected, targets)[1] == seals, "检查期间接手问题或预期已变")
+            versions = ({"@chat": receipt_code(target_hashes)} if args.chat else
+                        {str(p.resolve()): receipt_code([before[str(p)]]) for p in files})
+            facts.append(check_answers(rows, observed, versions, chat, peer=args.peer))
         require(fingerprints(paths) == before, "检查期间成品或输入变化，需要复验")
         require(fingerprints(dependencies) == dependencies, "检查期间页面依赖已改变")
         before.update(dependencies)
@@ -338,6 +454,10 @@ def main():
     subs = parser.add_subparsers(dest="action", required=True)
     subs.add_parser("hook")
     subs.add_parser("status")
+    clarify = subs.add_parser("clarify", help="登记将要问用户的用途问题，保留本次轮数")
+    clarify.add_argument("question")
+    resume = subs.add_parser("resume", help="接续已实际收到的自由文字答复")
+    resume.add_argument("--new-task", action="store_true", help="按用户当前这条新的成品委托重新询问轮数")
     identify = subs.add_parser("identify", help="从独立审阅的原件计算回执指纹，不读写验收状态")
     identify.add_argument("files", nargs="*")
     identify.add_argument("--chat", action="store_true")
@@ -348,6 +468,8 @@ def main():
     check.add_argument("--need", action="append", default=[])
     check.add_argument("--reject", action="append", default=[])
     check.add_argument("--cases", nargs=2, action="append", default=[])
+    check.add_argument("--questions", nargs=2, metavar=("EXPECTED", "OBSERVED"),
+                       help="从指定成品回答接手问题，逐题校验预期、版本与位置。问题可追加")
     check.add_argument("--suite")
     mode = check.add_mutually_exclusive_group()
     mode.add_argument("--recheck", action="store_true")
@@ -363,12 +485,15 @@ def main():
         else:
             session = os.getenv("CODEX_THREAD_ID") or os.getenv("CODEX_SESSION_ID")
             require(session, "需要在当前 Codex 会话运行")
-            if args.action == "status":
+            if args.action in ("status", "clarify", "resume"):
                 with locked(session) as (folder, s):
                     resolve_reply(folder, s)
-                    result = summary(s) if s else {"status": "inactive"}
-                    if s.get("status") in ("verified", "closed") and not freshness(s):
-                        result["status"] = "stale"
+                    if args.action == "status":
+                        result = summary(s) if s else {"status": "inactive"}
+                        if s.get("status") in ("verified", "closed") and not freshness(s):
+                            result["status"] = "stale"
+                    else:
+                        result = scope_command(folder, s, args)
             else:
                 result = inspect(session, args)
         print(json.dumps(result, ensure_ascii=False))

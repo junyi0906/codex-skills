@@ -55,6 +55,17 @@ class ReviewIntentTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assert_request(text, n)
 
+    def test_deliverable_drawings_open_a_new_review_with_recipient_questions(self):
+        for text in ("还是不太看的懂，再生成一张全局的思维导图给我，我看下整个消息和处理的流转到底是怎么走的",
+                     "请绘制一张消息时序图", "Draw a mind map, please.", "请写工程方案，作为开发依据"):
+            with self.subTest(text=text):
+                self.assert_request(text, None)
+                self.assertTrue(interpret(text).questions)
+        for text in ("思维导图是什么意思？", "只读，检查这张架构图。", "请把流程图的标题改为蓝色",
+                     "请给我把流程图标题改为蓝色。自审一轮。", "不用画流程图，只要写一封给家长的调课通知。自审一轮。",
+                     "请修改通知，把“生成思维导图”作为例句。"):
+            self.assertFalse(interpret(text).questions, text)
+
     def test_questions_examples_and_read_only_work(self):
         for text in (
             "3轮自检都检查了啥啊，确定自检了吗", "刚才的自审做了几轮？",

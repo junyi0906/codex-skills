@@ -10,6 +10,7 @@ class Request(NamedTuple):
     limit: Optional[int] = None
     answer: bool = False
     peer: bool = False
+    questions: bool = False
 
 
 NUM = dict(zip("零一二三四五", range(6)), 两=2)
@@ -31,6 +32,18 @@ CREATE = re.compile(
     r"(?:发现|找出|有).{0,15}问题.{0,15}(?:优化|修改|修正|修好|修复|改好)|"
     r"\b(?:write|create|build|fix|implement|edit|update|design)\b.{0,60}"
     r"\b(?:page|app|document|report|article|feature|skill|deck|website|script|file)\b")
+DIAGRAM = re.compile(r"(?:画|绘制|生成|制作|补画|重做|整理|设计|给我).{0,50}"
+                     r"(?:思维导图|脑图|架构图|流程图|时序图|消息流转图)|"
+                     r"\b(?:draw|create|redraw)\b.{0,50}\b(?:mind map|flowchart|sequence diagram)\b")
+HANDOFF = re.compile(r"(?:据此|照图|按图|照着图|只看图).{0,12}(?:实现|开发|编码|编写|拆分)|"
+                     r"(?:开发依据|工程交接|用于开发|供开发实施)")
+
+
+def draws_diagram(part):
+    match = DIAGRAM.search(part)
+    if not match or re.search(r"(?:不用|无需|不要|不必|别)(?:再|重新)?$", part[:match.start()]):
+        return False
+    return not re.match(r"(?:的)?(?:标题|字号|字体|颜色|配色|边框|背景色|线宽).{0,12}(?:改|换|调|加粗)", part[match.end():])
 # A limit on edits to a specific component is not a prohibition on all work.
 READ_ONLY = re.compile(
     r"(?:do not|don't) (?:edit|change|modify)|read[- ]only|只(?:读(?:审查|评审)?|(?:给|提|要)(?:出)?(?:评审|审核|审查)?(?:意见|建议)|列问题|解释|审阅并给意见)|"
@@ -162,7 +175,8 @@ def interpret(prompt, waiting=False):
         if n is not None:
             return Request(limit=n, answer=True)
     parts = list(clauses(text))
-    creation = any(CREATE.search(p) for p in parts)
+    diagram = any(draws_diagram(p) for p in parts)
+    creation = diagram or any(CREATE.search(p) for p in parts)
     review = uncertain = peer = False
     options, caps = [], []
     for p in parts:
@@ -209,4 +223,5 @@ def interpret(prompt, waiting=False):
     if creation or review or waiting:
         options.extend(caps)
     limit = options[0] if len(options) == 1 and not uncertain else None
-    return Request(creation or review, limit, waiting and not creation and limit is not None, peer)
+    questions = diagram or ((creation or review) and any(HANDOFF.search(p) for p in parts))
+    return Request(creation or review, limit, waiting and not creation and limit is not None, peer, questions)
