@@ -4,6 +4,8 @@ import json
 import unittest
 
 import test_review_gate as base
+import sys
+sys.path.insert(0, str(base.SCRIPTS))
 from review_intent import interpret
 
 
@@ -110,14 +112,41 @@ class TurnBindingTest(unittest.TestCase):
     def test_normal_hook_for_object_before_action_and_skip_on_true_choice(self):
         self.start_log()
         result=self.turn("A","你就把所有的这些架构全都画出来之后，我们才知道这样搭建合不合理。")
+        self.assertEqual(result,{})
+        self.assertEqual(self.invoke("status")["status"],"inactive")
+        result=self.turn("B","请把这些架构画出来，再自审。")
         self.assertIn("hookSpecificOutput",result)
         s=self.invoke("status");self.assertTrue(s["require_questions"]);self.assertIsNone(s["limit"])
-        q="这次交付自审最多几轮？";self.ask(q);self.answer(q,0,"A")
+        q="这次交付自审最多几轮？";self.ask(q);self.answer(q,0,"B")
         self.assertEqual(self.invoke("status")["status"],"skipped");self.check(fail=True)
+
+    def test_zero_and_delivery_instruction_in_one_live_message(self):
+        self.start_log()
+        self.turn("A","这份稿件请自审。")
+        self.user("0轮，直接把要更新的skill内容原样发我。我不说自审不要问我，把这条规则加到自审skill里", "A")
+        received = self.invoke("status")
+        self.assertEqual((received["status"], received["limit"]), ("skipped", 0))
+        self.assertEqual(self.stop(turn="A"), {})
+
+    def test_withdrawal_after_start_cancels_without_resetting_budget(self):
+        for i, cancel in enumerate(("不用自审了，直接发我。", "取消交付自审", "自审改成 0 轮。", "0轮")):
+            self.env["CODEX_THREAD_ID"] = f"thread-{i}"
+            if not i:
+                self.start_log()
+            else:
+                self.path.write_text("")
+                self.log("session_meta", {"id": self.env["CODEX_THREAD_ID"]})
+            self.turn("A", "请自审这份报告，最多两轮。")
+            task = self.check()["task"]
+            self.user(cancel, "A")
+            status = self.invoke("status")
+            self.assertEqual((status["status"], status["task"], status["round"]), ("skipped", task, 1))
+            self.check("--recheck", fail=True)
+            self.assertEqual(self.stop(turn="A"), {})
 
     def test_adjacent_turn_reply_preserves_only_the_waiting_task_that_asked_it(self):
         self.start_log()
-        self.turn("asking","请改这份报告。")
+        self.turn("asking","请改这份报告并自审。")
         old=self.invoke("status")
         title="交付自审最多几轮？"
         self.ask(title,"own-call")

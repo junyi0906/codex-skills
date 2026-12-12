@@ -15,8 +15,9 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from artifact_checks import Invalid, digest, fingerprint, fingerprints, require, validate
-from review_intent import Request, interpret
-from review_questions import check_answers, questions
+from review_intent import CREATE, Request, interpret, withdrawn, scope_text
+from review_scope import anchors, merge_scope, reply_kind, required_items
+from review_questions import check_answers, questions, check_coverage, peer_checks, validate_peer
 from review_turn import current
 
 HOME = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
@@ -86,14 +87,14 @@ def record(folder, state, what):
     row.update(event=what, time=int(time.time()))
     with (folder / "events.jsonl").open("a", encoding="utf-8") as fp:
         fp.write(json.dumps(row, ensure_ascii=False) + "\n")
-    if state.get("receipt") and what in ("measured", "independent-review", "closed", "incomplete"):
+    if state.get("receipt") and what in ("measured", "independent-review", "closed", "incomplete", "invalidated", "cancelled", "scope-question"):
         save(Path(state["receipt"]), summary(state))
 
 
 def context(s, extra=""):
     msg = ASK if s["limit"] is None else "本次用户选了最多 %d 轮。不要重复询问。" % s["limit"]
     if s.get("require_questions"):
-        msg += "先按接手者要做的事提问，再从指定成品取证，检查时使用 --questions。"
+        msg += "先按接手者要做的事提问，再从指定成品取证，用 --questions。查看 status 的范围下限，用 outline 核对原话分项。"
     msg += extra
     return {"hookSpecificOutput": {"hookEventName": PROMPT,
             "additionalContext": "交付自审。%s 交付前按 %s 运行本机检查。仅操作获准成品。" % (msg, GUIDE)}}
@@ -103,7 +104,7 @@ def new_task(folder, s, turn, request, origin="prompt_hook"):
     s.clear()
     s.update(task=secrets.token_hex(10), turn=turn, seen_turn=turn, origin=origin, start=int(time.time()),
              limit=request.limit, round=0, retry=0, require_peer=request.peer,
-             require_questions=request.questions,
+             require_questions=request.questions, scope=merge_scope({}, request.scope),
              status="waiting" if request.limit is None else ("ready" if request.limit else "skipped"))
     record(folder, s, "selection")
 
@@ -120,39 +121,54 @@ def scope_answer(text, question_id):
 
 def resume_scope(folder, s, turn):
     s.update(turn=turn, status="stale" if s["round"] else "ready")
-    for key in ("scope_question", "scope_reply", "scope_offset", "scope_warned", "scope_active"):
+    for key in ("scope_question", "scope_terms", "scope_reply", "scope_offset", "scope_warned", "scope_active"):
         s.pop(key, None)
     record(folder, s, "scope-resumed")
 
 
 def pending_input(folder, s, text, turn):
-    if text.strip().startswith("<send_user_message_question_reply>"):
+    bound = text.strip().startswith("<send_user_message_question_reply>")
+    if bound:
         text = scope_answer(text, s["scope_question"])
     if not text.strip() or text.lstrip().startswith("<environment_context>"):
         return {}
+    if withdrawn(text):
+        return cancel(folder, s, turn)
     request = interpret(text)
-    deferred = bool(re.search(r"(?:等|待)我.{0,16}(?:确认|定下|决定|答复|回复).{0,12}再(?:审|验|做|继续|交)|"
-                              r"^\s*(?:还没定|尚未确定|还没决定|待定|暂不决定)(?:[，。,!.！\s]|$)|"
-                              r"\b(?:not decided yet|wait for my confirmation)\b", text, re.I))
-    s["scope_reply"] = {"turn": turn, "request": request._asdict(), "deferred": deferred}
+    kind = reply_kind(text, bound, s.get("scope_terms", ()))
+    new = bool(CREATE.search(text)) and kind != "wait" and not bound
+    s["scope_reply"] = {"turn": turn, "request": request._asdict(), "deferred": kind != "answer",
+                        "new_deliverable": new, "kind": kind}
     return context(s, "上一项用途问题在等答复。若这条已明确回答该问题，运行 resume 沿用原任务；"
                    "若明确另有成品委托，运行 resume --new-task。普通插问可直接答。")
+
+
+def cancel(folder, s, turn):
+    if s.get("task") and s["status"] not in ("closed", "incomplete", "skipped"):
+        s.update(turn=turn, seen_turn=turn, limit=0, status="skipped", ticket=None, attempt=None, proof=None)
+        record(folder, s, "cancelled")
+    return {}
 
 
 def start(folder, s, event):
     text, turn = event.get("prompt", ""), event.get("turn_id")
     if not turn or not isinstance(text, str):
         return {}
+    if s.get("task") and withdrawn(text) and s["status"] not in ("closed", "incomplete", "skipped"):
+        return cancel(folder, s, turn)
     if s.get("status") == "clarifying":
         return pending_input(folder, s, text, turn)
     if s.get("turn") == turn and s.get("status") not in ("waiting", "idle"):
         return {}
-    waiting = s.get("status") == "waiting" and time.time() - s["start"] < DAY
+    waiting = (s.get("status") == "waiting" and s.get("seen_turn") == s.get("turn")
+               and time.time() - s["start"] < DAY)
     request = interpret(text, waiting)
     limit = request.limit
     if waiting and request.answer:
         s.update(turn=turn, limit=limit, status="ready" if limit else "skipped", retry=0,
                  require_peer=s.get("require_peer", False) or request.peer)
+        s["scope"] = merge_scope(s.get("scope"), request.scope)
+        s["require_questions"] |= request.questions
         record(folder, s, "selection")
     elif request.requested:
         new_task(folder, s, turn, request)
@@ -228,6 +244,9 @@ def sync_current(folder, s, session, *, event=None, recover=False):
     view = current(HOME, session, hint, waiting_turn)
     if not view or not view.active or (event.get("turn_id") and event["turn_id"] != view.id):
         return view
+    if (view.cancelled or view.choice == 0) and (s.get("turn") == view.id or view.continues_waiting):
+        cancel(folder, s, view.id)
+        return view
     if s.get("status") == "clarifying":
         return view
     if s.get("turn") == view.id or view.continues_waiting:
@@ -242,8 +261,9 @@ def sync_current(folder, s, session, *, event=None, recover=False):
     request = view.request
     if not request.requested and view.choice is None:
         return view
-    request = Request(True, view.choice if view.choice is not None else request.limit,
-                      False, request.peer, request.questions or view.diagram_question)
+    scope = merge_scope(request.scope, {"diagram": view.diagram_question})
+    request = Request(True, 0 if view.cancelled else (view.choice if view.choice is not None else request.limit),
+                      False, request.peer, request.questions or view.diagram_question, scope)
     source = "current_turn_recovery" if recover else ("desktop_reply" if view.choice is not None else "prompt_hook")
     new_task(folder, s, view.id, request, source)
     s.update(transcript=str(view.path), seen_turn=view.id, seen_transcript=str(view.path))
@@ -269,7 +289,7 @@ def scope_command(folder, s, args):
                 "只能在已选轮数、尚未结束的任务中登记一个具体问题")
         path = Path(s["transcript"]).resolve() if s.get("transcript") else None
         offset = path.stat().st_size if path and path.is_relative_to(HOME / "sessions") and path.is_file() else 0
-        s.update(status="clarifying", scope_question=sha(q), scope_offset=offset,
+        s.update(status="clarifying", scope_question=sha(q), scope_terms=sorted(anchors(q)), scope_offset=offset,
                  scope_warned=False, ticket=None, attempt=None, proof=None, peer=None)
         record(folder, s, "scope-question")
         return summary(s)
@@ -277,12 +297,17 @@ def scope_command(folder, s, args):
     require(s.get("status") == "clarifying" and candidate, "尚无可接续的用户答复")
     if args.new_task:
         req = Request(**candidate["request"])
+        require(candidate.get("kind") != "wait", "用户要求等待确认，请保留待答状态")
+        if not req.requested and candidate.get("new_deliverable"):
+            s.update(status="incomplete", seen_turn=candidate["turn"])
+            record(folder, s, "incomplete")
+            return {"status": "inactive", "previous_task": s["task"]}
         require(req.requested, "当前答复未识别为新的成品委托")
         transcript = s.get("transcript")
         new_task(folder, s, candidate["turn"], req)
         s["transcript"] = transcript
     else:
-        require(not candidate.get("deferred"), "用户要求等待确认，请保留待答状态")
+        require(candidate.get("kind") == "answer", "原问题仍在等待确认。插问、待定或无明确关联的消息不能接续")
         resume_scope(folder, s, candidate["turn"])
     return summary(s)
 
@@ -305,12 +330,16 @@ def peer_result(folder, s, event):
         return {}
     message = (event.get("last_assistant_message") or "").strip()
     match = re.fullmatch(r"RR ([a-f0-9]{24}) (PASS|FAIL|BLOCKED)\s+(.+)", message, re.S)
-    if not match or match[1] != s.get("ticket") or len(match[3].strip()) < 12:
+    if not match or match[1] != s.get("ticket") or not match[3].strip():
         return {}
     if match[2] == "PASS":
         code, _, finding = match[3].partition(" ")
-        if code != s.get("review_code") or len(finding.strip()) < 12:
+        if code != s.get("review_code") or not s.get("peer_checks"):
             return {}
+        try:
+            validate_peer(finding, s["peer_checks"])
+        except (ValueError, TypeError, RecursionError, UnicodeError):
+            return {"systemMessage": "本版独立回执未逐项核实或存在冲突，请按原题核对后重交。"}
     verdict = {"PASS": "verified", "FAIL": "failed", "BLOCKED": "blocked"}[match[2]]
     s.update(peer=sha(event["agent_id"]), proof=sha(message),
              status=verdict if freshness(s) else "stale", ticket=None)
@@ -402,42 +431,84 @@ def hook(event):
         return peer_result(folder, state, event)
 
 
-def plan(args, *, peer=None):
+def constraints(args, files):
+    """Additive, order-independent conditions. Never persist prompt or assertion values."""
+    main = str(files[0]) if files else "@chat"
+    items = [["chat", args.chat], ["main", main]]
+    if args.peer:
+        items.append(["peer"])
+    items.extend(["file", str(p)] for p in files)
+    items.extend(["need", main, value] for value in args.need)
+    items.extend(["need", str(Path(p).absolute()), value] for p, value in args.need_in)
+    items.extend(["role", role, str(Path(p).absolute())] for role, p in args.role)
+    items.extend(["reject", value] for value in args.reject)
+    items.extend(["pair", str(Path(a).absolute()), str(Path(b).absolute())] for a, b in args.cases)
+    if args.suite:
+        items.append(["suite", str(Path(args.suite).absolute())])
+    if args.questions:
+        items.append(["questions"])
+    return {sha(json.dumps(x)) for x in items}
+
+
+def plan(args):
     files = [Path(p).absolute() for p in args.files]
     require(bool(files) != args.chat, "请选择成品文件或 --chat 之一")
-    require(len(set(files)) == len(files), "不可重复登记同一文件")
+    require(len({p.resolve() for p in files}) == len(files), "不可重复登记同一文件")
+    ids = [p.stat() for p in files if p.is_file()]
+    require(len({(stat.st_dev, stat.st_ino) for stat in ids}) == len(ids), "同一成品的链接不能算多份")
     pairs = [(Path(a).absolute(), Path(b).absolute()) for a, b in args.cases]
     suite = Path(args.suite).absolute() if args.suite else None
-    require(args.need or pairs or suite or args.peer or args.questions,
+    require(args.need or args.need_in or pairs or suite or args.peer or args.questions,
             "请按原始要求指定 --need、--cases、--suite、--questions 或 --peer")
+    require(all(Path(p).absolute() in files for p, _ in args.need_in), "--need-in 的目标须列在成品清单中")
     evidence = [p for pair in pairs for p in pair]
     tests = sorted(suite.rglob("*.py")) if suite else []
     require(not suite or tests, "未找到测试代码")
     require(not set(files) & set(tests), "测试代码与成品请分开登记")
     fixed = fingerprints([a for a, _ in pairs] + tests)
-    spec = [list(map(str, files)), args.chat, args.peer if peer is None else peer, args.need, args.reject,
+    spec = [list(map(str, files)), args.chat, args.peer, args.need, args.reject,
             list(map(str, evidence)), str(suite), fixed]
+    if args.need_in or args.role:
+        spec.append(sorted(constraints(args, files)))
     identity = sha(json.dumps(spec, sort_keys=True))
-    return files, pairs, suite, evidence + tests, identity
+    return files, pairs, suite, evidence + tests, fixed, identity
 
 
 def summary(s):
     result = {key: s[key] for key in ("task", "turn", "origin", "limit", "round", "phase", "retry", "status", "version", "require_peer",
               "require_questions", "counts", "ticket", "stalled", "artifacts", "receipt") if key in s}
+    scope = s.get("scope", {})
+    result.update(minimum_files=scope.get("minimum", 1), required_items=len(scope.get("sources", [])),
+                  diagram=scope.get("diagram", False))
     if s.get("status") == "clarifying":
         result.update(reply_received=bool(s.get("scope_reply")), wait_requested=bool(s.get("scope_reply", {}).get("deferred")))
     return result
 
 
 def inspect(session, args):
-    files, pairs, suite, support, identity = plan(args)
+    requested = constraints(args, [Path(p).absolute() for p in args.files])
+    # Retire a previous verdict *before* reading new inputs. A missing file, malformed
+    # question or rejected weakening must never leave a usable pass or live ticket.
+    with locked(session) as (folder, s):
+        view = sync_current(folder, s, session)
+        resolve_reply(folder, s)
+        require(observed_now(s, view), "当前轮次没有这份验收任务，不能沿用前一项的选择或凭据")
+        require(s.get("limit") and s.get("status") not in ("closed", "incomplete", "clarifying", "checking"),
+                "本次未选择轮数、已结束、正在等待回答或已有检查正在运行")
+        task = s["task"]
+        if s.get("status") in ("verified", "peer_pending"):
+            s.update(status="stale", ticket=None, proof=None, peer=None, attempt=None)
+            record(folder, s, "invalidated")
+        if s.get("round") and (args.recheck or args.next) and set(s.get("conditions", ())) <= requested:
+            s["conditions"] = sorted(requested)
+    files, pairs, suite, support, fixed, identity = plan(args)
     chat = sys.stdin.read().strip() if args.chat else None
     targets = {"@chat"} if args.chat else {str(p.resolve()) for p in files}
     rows, seals = {}, set()
     if args.questions:
         expected, observed = (Path(p).absolute() for p in args.questions)
         require(not expected.samefile(observed)
-                and not any(p.samefile(f) for p in (expected, observed) for f in files),
+                and not any(p.samefile(f) for p in (expected, observed) for f in files if f.is_file()),
                 "接手问题、实测与成品必须分开")
         rows, seals = questions(expected, targets)
         support += [expected, observed]
@@ -445,6 +516,7 @@ def inspect(session, args):
         view = sync_current(folder, s, session)
         require(observed_now(s, view), "当前轮次没有这份验收任务，不能沿用前一项的选择或凭据")
         resolve_reply(folder, s)
+        require(s.get("task") == task and s.get("status") != "checking", "任务已变化或正在检查")
         require(s and s.get("limit") and s["status"] not in ("closed", "incomplete"),
                 "尚未收到本任务的轮数选择、已跳过或已结束。请先查 status")
         require(s["status"] != "clarifying", "用途待确认，请先取得并接续用户答复")
@@ -452,9 +524,11 @@ def inspect(session, args):
         require(not s.get("require_peer") or args.peer, "本任务要求独立评审，需加入 --peer")
         require(not s.get("require_questions") or rows, "请用 --questions 核对接手者能从指定成品作出的决定")
         require(set(s.get("question_seals", ())) <= seals, "新问题可以追加，原问题、目标成品和预期须保留")
-        if s.get("plan") and s["plan"] != identity:
-            require(args.peer and s["plan"] == plan(args, peer=False)[-1],
-                    "验收范围、预期或标准发生变化，不能沿用旧任务放宽条件")
+        require(set(s.get("conditions", ())) <= requested and s.get("fixed", {}).items() <= fixed.items(),
+                "验收范围、预期或标准发生变化。可以增加成品和检查，不能移除或放宽原条件")
+        if s.get("plan") and "fixed" not in s:
+            require(s["plan"] == identity, "升级前的验收须沿用原命令，保留全部条件")
+        check_coverage(s.get("scope", {}), files, rows, args)
         first = not s["round"]
         if first:
             require(not args.recheck and not args.next, "请先进行初查")
@@ -466,7 +540,8 @@ def inspect(session, args):
             s["round"] += 1
         attempt = secrets.token_hex(12)
         directory = private_dir(folder / s["task"] / attempt)
-        s.update(plan=identity, question_seals=sorted(seals), attempt=attempt, phase="recheck" if args.recheck else "check",
+        s.update(plan=identity, conditions=sorted(requested), fixed=fixed, question_seals=sorted(seals),
+                 attempt=attempt, phase="recheck" if args.recheck else "check",
                  status="checking", ticket=None, peer=None, proof=None, counts=[], hashes={}, screens={}, receipt=None, artifacts={},
                  suite=str(suite) if suite else None,
                  tests=sorted(str(p) for p in suite.rglob("*.py")) if suite else [])
@@ -480,12 +555,18 @@ def inspect(session, args):
             require(all(b.stat().st_mtime_ns >= newest for _, b in pairs),
                     "实测结果早于本次成品，请重新取得实测")
         dependencies = {}
-        facts, images = validate(files, args.need, args.reject, pairs, suite, directory, chat, dependencies)
+        views = {}
+        facts, images = validate(files, args.need, args.reject, pairs, suite, directory, chat, dependencies,
+                                 need_in=args.need_in, views=views)
+        checks = {}
         if rows:
             require(questions(expected, targets)[1] == seals, "检查期间接手问题或预期已变")
             versions = ({"@chat": receipt_code(target_hashes)} if args.chat else
                         {str(p.resolve()): receipt_code([before[str(p)]]) for p in files})
-            facts.append(check_answers(rows, observed, versions, chat, peer=args.peer))
+            answers = check_answers(rows, observed, versions, chat, views, peer=args.peer)
+            facts.append(f"从指定成品核对 {len(rows)} 个接手问题")
+        if args.peer:
+            checks = peer_checks(rows, answers if rows else {}, files)
         require(fingerprints(paths) == before, "检查期间成品或输入变化，需要复验")
         require(fingerprints(dependencies) == dependencies, "检查期间页面依赖已改变")
         before.update(dependencies)
@@ -507,7 +588,7 @@ def inspect(session, args):
     with locked(session) as (folder, s):
         require(s.get("attempt") == attempt and s.get("status") == "checking", "任务已变化，旧证据不能复用")
         s.update(status="peer_pending" if args.peer else "verified", hashes=before,
-                 version=stamp, screens=screens, chat=chat_hash, counts=facts,
+                 version=stamp, screens=screens, chat=chat_hash, counts=facts, peer_checks=checks,
                  artifacts={str(p): before[str(p)] for p in files},
                  receipt=str(directory / "receipt.json"),
                  ticket=attempt if args.peer else None,
@@ -522,6 +603,7 @@ def main():
     subs = parser.add_subparsers(dest="action", required=True)
     subs.add_parser("hook")
     subs.add_parser("status")
+    subs.add_parser("outline", help="从标准输入的原始要求显示可识别的清单分项，不写入状态")
     subs.add_parser("sync-current", help="从本聊天当前正在进行的真实委托或已答选择题恢复登记")
     clarify = subs.add_parser("clarify", help="登记将要问用户的用途问题，保留本次轮数")
     clarify.add_argument("question")
@@ -535,6 +617,10 @@ def main():
     check.add_argument("--chat", action="store_true")
     check.add_argument("--peer", action="store_true")
     check.add_argument("--need", action="append", default=[])
+    check.add_argument("--need-in", nargs=2, action="append", default=[], metavar=("FILE", "TEXT"),
+                       help="检查指定成品的必含内容，--need 只检查第一份成品")
+    check.add_argument("--role", nargs=2, action="append", default=[], metavar=("ROLE", "FILE"),
+                       help="文件名无法明确对应时，声明原始任务里的文件用途")
     check.add_argument("--reject", action="append", default=[])
     check.add_argument("--cases", nargs=2, action="append", default=[])
     check.add_argument("--questions", nargs=2, metavar=("EXPECTED", "OBSERVED"),
@@ -547,6 +633,8 @@ def main():
     try:
         if args.action == "hook":
             result = hook(json.load(sys.stdin))
+        elif args.action == "outline":
+            result = {"items": required_items(scope_text(sys.stdin.read()))}
         elif args.action == "identify":
             require(bool(args.files) != args.chat, "按交付顺序给出全部文件，或用 --chat 传入原文")
             values = [sha(sys.stdin.read().strip())] if args.chat else [fingerprint(p) for p in args.files]

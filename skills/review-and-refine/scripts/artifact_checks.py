@@ -40,6 +40,11 @@ def fingerprints(paths):
     return {str(p): fingerprint(p) for p in paths}
 
 
+def markdown_body(text):
+    """Exclude HTML comments, including multiline and unclosed comments."""
+    return re.sub(r"<!--.*?(?:-->|\Z)", "\n", text, flags=re.S)
+
+
 def exact_pair(expected, observed):
     require(not expected.samefile(observed), "预期和实测必须是两个独立文件")
     left, right = load(expected), load(observed)
@@ -181,15 +186,18 @@ def run_suite(folder):
     return int(n[1])
 
 
-def validate(files, positive, negative, pairs, suite, directory, chat=None, dependencies=None):
+def validate(files, positive, negative, pairs, suite, directory, chat=None, dependencies=None,
+             need_in=(), views=None):
     """Return non-sensitive measurements and paths. Semantics require a separate review."""
-    texts, pictures, facts, web = [], [], [], []
+    texts, pictures, facts, web, by_file = [], [], [], [], {}
+    views = {} if views is None else views
     if dependencies is None:
         dependencies = {}
     if chat is not None:
-        require(has_content(chat), "聊天正文为空")
-        texts.append(chat)
+        require(has_content(markdown_body(chat)), "聊天正文为空")
+        texts.append(markdown_body(chat))
     for index, path in enumerate(files):
+        t, w = len(texts), len(web)
         require(path.is_file() and path.stat().st_size, "缺失文件或文件为空")
         suffix = path.suffix.lower()
         images = []
@@ -209,6 +217,15 @@ def validate(files, positive, negative, pairs, suite, directory, chat=None, depe
                     with zipfile.ZipFile(path) as z:
                         texts.extend(text_nodes(z.read(p)) for p in z.namelist()
                                      if re.fullmatch(r"ppt/slides/slide\d+\.xml", p))
+        elif suffix == ".svg":
+            from review_svg import render_svg
+            folder = directory / str(index)
+            folder.mkdir(mode=0o700)
+            view = render_svg(path, folder)
+            views[str(path.resolve())] = view
+            texts.append(view["text"])
+            images = [snapshot_png(view["picture"])]
+            facts.append("已渲染 SVG 并检查可见标签和连线")
         elif suffix == ".docx":
             with zipfile.ZipFile(path) as z:
                 text = text_nodes(z.read("word/document.xml"))
@@ -221,6 +238,8 @@ def validate(files, positive, negative, pairs, suite, directory, chat=None, depe
             facts.append("图像可解码")
         else:
             data = path.read_text(encoding="utf-8-sig")
+            if suffix in {".md", ".markdown"}:
+                data = markdown_body(data)
             require(has_content(data) and "\x00" not in data, "没有可检查的文字或暂不支持该格式")
             if suffix == ".json":
                 json.loads(data)
@@ -228,16 +247,20 @@ def validate(files, positive, negative, pairs, suite, directory, chat=None, depe
                 compile(data, str(path), "exec")
             texts.append(data)
         pictures.extend(images)
-    for i, phrase in enumerate(positive):
-        present = any(phrase in t for t in texts) or any(all(phrase in t for t in view) for view in web)
+        by_file[path] = (texts[t:], web[w:])
+    checks = [(files[0] if files else None, phrase) for phrase in positive]
+    checks.extend((Path(p).absolute(), phrase) for p, phrase in need_in)
+    for i, (path, phrase) in enumerate(checks):
+        content, visible = by_file[path] if path else (texts, web)
+        present = any(phrase in t for t in content) or any(all(phrase in t for t in view) for view in visible)
         require(has_content(phrase) and present,
                 "第 %d 条必含内容缺失" % (i + 1))
     for i, phrase in enumerate(negative):
         require(has_content(phrase) and (texts or web) and all(phrase not in t for t in texts)
                 and all(phrase not in t for view in web for t in view),
                 "第 %d 条禁用内容检查失败" % (i + 1))
-    if positive or negative:
-        facts.append("文字断言 %d 项" % (len(positive) + len(negative)))
+    if checks or negative:
+        facts.append("文字断言 %d 项" % (len(checks) + len(negative)))
     for expected, observed in pairs:
         facts.append("比对 %d 项" % exact_pair(expected, observed))
     if suite:

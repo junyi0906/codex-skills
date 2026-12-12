@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 from typing import NamedTuple, Optional
 
-from review_intent import Request, WRAPPER, interpret, user_answer
+from review_intent import Request, WRAPPER, interpret, user_answer, withdrawn
 
 
 class Turn(NamedTuple):
@@ -16,6 +16,7 @@ class Turn(NamedTuple):
     path: Path
     diagram_question: bool
     continues_waiting: bool
+    cancelled: bool
 
 
 # The desktop writes JSONL. Locate real top-level boundary records before parsing user inputs.
@@ -110,15 +111,6 @@ def matched_answer(message, calls):
         return None, ""
 
 
-def task_text(message):
-    # Client environment blocks, tool outputs, quoted questions and delegated messages are not user requests.
-    if message.startswith("# Files mentioned by the user:") and "## My request:" in message:
-        return message.split("## My request:", 1)[1].strip()
-    if message.startswith(("<", "# AGENTS.md instructions")):
-        return ""
-    return message
-
-
 def remember_question(p, calls):
     tool = p.get("name", "").rsplit(".", 1)[-1]
     if p.get("type") != "function_call" or tool not in QUESTION_TOOLS or not isinstance(p.get("call_id"), str):
@@ -148,7 +140,7 @@ def current(home, session, hint=None, waiting_turn=None):
                     return None
                 turn, active, offset = window
                 request, answer, question = Request(), None, ""
-                outstanding, carried = None, False
+                outstanding, carried, cancelled = None, False, False
                 if active:
                     calls = {}
                     log.seek(offset)
@@ -184,7 +176,11 @@ def current(home, session, hint=None, waiting_turn=None):
                             else:
                                 outstanding = text
                         else:
-                            directive = interpret(task_text(text))
+                            if withdrawn(text):
+                                cancelled = True
+                            directive = interpret(text, waiting=waiting_turn == turn)
+                            if directive.answer:
+                                answer = directive.limit
                             if directive.requested:
                                 request = directive
                     # Some app versions send a choice as a separate user turn. Only the
@@ -204,7 +200,7 @@ def current(home, session, hint=None, waiting_turn=None):
                             answer, question = matched_answer(outstanding, calls)
                             carried = answer is not None
                 diagram_question = bool(re.search(r"(?:架构图|思维导图|流程图|时序图|工程交接)", question))
-                return Turn(turn, active, request, answer, path, diagram_question, carried)
+                return Turn(turn, active, request, answer, path, diagram_question, carried, cancelled)
     except (OSError, ValueError, AttributeError, TypeError):
         return None
 

@@ -25,8 +25,10 @@ class GateTest(unittest.TestCase):
         self.output.write_text("东门 16:30 开放", encoding="utf-8")
 
     def invoke(self, *args, body="", fail=False, program=GATE):
-        r = subprocess.run([sys.executable, "-IB", str(program), *args], env=self.env, cwd=self.root,
-                           input=body, encoding="utf-8", capture_output=True, timeout=10)
+        # The CLI (unlike hooks) may need the user's local renderer packages.
+        render = args[0] == "check" and any(str(v).endswith(".svg") for v in args)
+        r = subprocess.run([sys.executable, "-B" if render else "-IB", str(program), *args], env=self.env, cwd=self.root,
+                           input=body, encoding="utf-8", capture_output=True, timeout=30 if render else 10)
         self.assertNotIn("Traceback", r.stderr)
         if fail:
             self.assertNotEqual(r.returncode, 0, r.stdout)
@@ -57,16 +59,20 @@ class GateTest(unittest.TestCase):
         self.assertEqual(self.invoke("status")["status"], "skipped")
 
     def test_ambiguous_old_and_negated_choices_do_not_authorize_review(self):
-        for i, prompt in enumerate(("以前自审 4 轮，这次帮我改通知。", "不要跳过自审，帮我写通知。",
-                                    "把自审 3 轮改成 1 轮，重写通知。", "请改通知，尚未决定是否跳过自审。",
+        for prompt in ("以前自审 4 轮，这次帮我改通知。", "请改通知，尚未决定是否跳过自审。",
+                       "把要更新的skill内容再发我一遍", "请修复公告，最多 2 轮"):
+            self.assertEqual(self.start(prompt), {})
+            self.assertEqual(self.stop(), {})
+            self.assertEqual(self.invoke("status")["status"], "inactive")
+        for i, prompt in enumerate(("不要跳过自审，帮我写通知。", "请自审，3 轮或 1 轮，重写通知。",
                                     "自审 6 轮，写一篇文章。", "请写一篇文章，最多自审 1 到 5 轮")):
             self.start(prompt, str(i))
             self.assertEqual(self.invoke("status")["status"], "waiting", prompt)
-        self.start("请修复公告，最多 2 轮", "valid")
+        self.start("请修复公告，自审最多 2 轮", "valid")
         self.assertEqual(self.invoke("status")["limit"], 2)
 
     def test_selection_is_not_inferred_or_reused(self):
-        self.start("请写一篇文章。")
+        self.start("请写一篇文章，并自审。")
         self.assertEqual(self.invoke("status")["status"], "waiting")
         self.assertEqual(self.stop("你选几轮？"), {})
         self.start("3 轮", turn="B")
@@ -74,15 +80,21 @@ class GateTest(unittest.TestCase):
         self.check()
         self.stop(turn="B")
         self.start("请再写一篇文章", turn="C")
+        self.assertEqual(self.invoke("status")["status"], "inactive")
+        self.assertEqual(self.stop(turn="C"), {})
+        self.start("请自审这篇文章", turn="C2")
         self.assertIsNone(self.invoke("status")["limit"])
-        self.assertEqual(self.stop(turn="C")["decision"], "block")
-        self.assertNotIn("decision", self.stop(turn="C"))
+        self.assertEqual(self.stop(turn="C2")["decision"], "block")
+        self.assertNotIn("decision", self.stop(turn="C2"))
+        self.assertEqual(self.start("0轮，直接原样发我。", turn="D"), {})
+        self.assertEqual(self.invoke("status")["status"], "skipped")
+        self.assertEqual(self.stop(turn="D"), {})
 
     def test_desktop_answer_is_scoped_to_the_active_user_turn(self):
         d = self.home / "sessions"
         d.mkdir()
         transcript = d / "test.jsonl"
-        self.start("请写一篇公告", transcript_path=str(transcript))
+        self.start("请写一篇公告，然后自审。", transcript_path=str(transcript))
         def reply(n, role):
             answer = json.dumps([{"question": "自审几轮？", "answer": "%d 轮" % n}], ensure_ascii=False)
             msg = "<send_user_message_question_reply>\n" + answer + "\n</send_user_message_question_reply>"
@@ -122,7 +134,8 @@ class GateTest(unittest.TestCase):
         def receipt(agent, value):
             self.event("SubagentStop", "Z", agent_id=agent, last_assistant_message=value)
         code = self.invoke("identify", str(self.output))["review_code"]
-        good = "RR %s PASS %s 第一句明确写了东门在十六点三十分开放，符合场地确认。" % (ticket, code)
+        good = "RR %s PASS %s " % (ticket, code) + json.dumps(
+            {"@1": dict(at="第一句", answer="东门 16:30 开放", basis="开放地点和时间与场地确认一致", verdict="PASS")})
         receipt("thread-one", good)
         receipt("second", good.replace(ticket, "a"*24))
         receipt("second", good.replace(code, "b"*24))
@@ -243,30 +256,37 @@ class GateTest(unittest.TestCase):
 
     def test_drawing_needs_answers_from_the_drawing_even_if_the_checklist_passes(self):
         diagram, notes = self.root / "图.svg", self.root / "附录.md"
-        diagram.write_text('<svg><desc>沿用原目的</desc><text>询问用途</text></svg>')
+        def draw(label):
+            diagram.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="500" height="130">'
+                '<desc>沿用原目的</desc><text x="20" y="40">开始</text>'
+                '<line x1="70" y1="35" x2="178" y2="35" stroke="black" stroke-width="2"/>'
+                '<text x="200" y="40">' + label + '</text></svg>')
+        draw("询问用途")
         notes.write_text("沿用原目的")
-        self.start("还是不太看的懂，再生成一张全局的思维导图给我，我看下整个消息和处理的流转到底是怎么走的")
+        self.start("还是不太看的懂，再生成一张全局的思维导图给我，我看下整个消息和处理的流转到底是怎么走的。请自审。")
         self.start("2 轮", "B")
         files = [str(diagram), str(notes)]
-        old = ["check", *files, "--need", "询问用途"]
+        old = ["check", *files, "--need", "开始", "--need-in", str(notes), "沿用原目的"]
         self.assertTrue(self.invoke("status")["require_questions"])
         self.assertIn("--questions", self.invoke(*old, fail=True))
         self.assertEqual(self.invoke("status")["round"], 0)
         expected, observed = self.root / "问题.json", self.root / "实测.json"
         task = "已确认用途时怎样处理"
-        expected.write_text(json.dumps({task: {"target": str(diagram), "expect": "已有用途时沿用原目的"}}))
+        expected.write_text(json.dumps({task: {"target": str(diagram), "expect": "已有用途时沿用原目的",
+                                               "route": ["开始", "已有用途时沿用原目的"]}}))
         def observe(answer, at, path=diagram):
             version = self.invoke("identify", str(path))["review_code"]
             observed.write_text(json.dumps({task: dict(answer=answer, at=at, version=version)}))
         flags = [*old, "--questions", str(expected), str(observed)]
         observe("已有用途时沿用原目的", "沿用原目的")
         self.assertIn("指定成品", self.invoke(*flags, fail=True))  # Only in metadata and notes.
-        diagram.write_text("<svg><text>已有用途时沿用原目的</text><text>缺失时询问用途</text></svg>")
+        draw("已有用途时沿用原目的")
         self.assertIn("版本不符", self.invoke(*flags, "--recheck", fail=True))
-        diagram.write_text("<svg><text>已有用途时沿用原目的</text></svg>")
+        draw("已有用途时沿用原目的")
+        notes.write_text("附录未提供处理方式")
         observe("已有用途时沿用原目的", "已有用途时沿用原目的")
         self.assertIn("必含内容缺失", self.invoke(*flags, "--next", fail=True))
-        diagram.write_text("<svg><text>已有用途时沿用原目的</text><text>缺失时询问用途</text></svg>")
+        notes.write_text("沿用原目的")
         observe("已有用途时沿用原目的", "已有用途时沿用原目的")
         self.assertEqual(self.invoke(*flags, "--recheck")["status"], "verified")
         self.assertNotIn("decision", self.stop(turn="B"))
@@ -332,12 +352,16 @@ class GateTest(unittest.TestCase):
         self.assertIn("直接给出决定", self.invoke(*cmd, fail=True))
         answer("沿用原负责人")
         self.assertIn("直接给出决定", self.invoke(*cmd, "--recheck", fail=True))
+        self.output.write_text("沿用原负责人。")
+        code = self.invoke("identify", str(self.output))["review_code"]
+        answer("沿用原负责人")
         pending = self.invoke(*cmd, "--next", "--peer")
         self.assertEqual(pending["status"], "peer_pending")
         self.assertIn("标准发生变化", self.invoke(*cmd, "--recheck", fail=True))
+        self.assertEqual(self.invoke("status")["status"], "stale")
         self.event("SubagentStop", agent_id="reader", last_assistant_message=
                    "RR %s FAIL 第二句明确禁止沿用原负责人，原题所需的分支在这里缺失。" % pending["ticket"])
-        self.assertEqual(self.invoke("status")["status"], "failed")
+        self.assertEqual(self.invoke("status")["status"], "stale")  # the retired ticket cannot be reused
 
     def test_wait_for_purpose_and_resume_a_plain_answer_including_an_imperative(self):
         question = "是给学员找教室，还是给夜班前台处理已经签到的人？"
@@ -377,8 +401,8 @@ class GateTest(unittest.TestCase):
         self.invoke("clarify", "办入住要带什么？")
         self.start("另外请写一份消防公告。", "D")
         new = self.invoke("resume", "--new-task")
-        self.assertNotEqual(new["task"], old["task"])
-        self.assertEqual((new["status"], new["round"], new["limit"]), ("waiting", 0, None))
+        self.assertEqual(new, {"status": "inactive", "previous_task": old["task"]})
+        self.assertEqual(self.stop(turn="D"), {})
 
     def test_desktop_scope_answer_reads_only_a_new_user_reply_to_the_registered_question(self):
         path = self.home / "sessions" / "local.jsonl"

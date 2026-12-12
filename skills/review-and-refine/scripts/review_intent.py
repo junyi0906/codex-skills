@@ -3,6 +3,7 @@ import json
 import re
 import unicodedata
 from typing import NamedTuple, Optional
+from review_scope import scope_for
 
 
 class Request(NamedTuple):
@@ -11,6 +12,7 @@ class Request(NamedTuple):
     answer: bool = False
     peer: bool = False
     questions: bool = False
+    scope: Optional[dict] = None
 
 
 NUM = dict(zip("零一二三四五", range(6)), 两=2)
@@ -60,7 +62,7 @@ READ_ONLY = re.compile(
     r"只(?:检查|评审|审阅|看看|看)(?:$|[,。!]|不改|不修)|"
     r"(?:不要|不许|别|禁止|不必|不)(?:直接|再)?(?:修|更)?改(?:动)?(?:原[文稿件]|任何内容|文件|文章|正文)?(?=$|[,。!\n])")
 REPORT = re.compile(
-    r"^(?:我想了解|我想知道|请确认|请说明|请问|为什么|有没有|如何|怎么|请?解释|请?介绍|能否说明|是否|你知道|假如|假设|例如|比如|举例|如果|默认)|"
+    r"^(?:我想了解|我想知道|请确认|请说明|请问|为什么|有没有|如何|怎么|请?解释|请?介绍|能否说明|是否|你知道|假如|假设|例如|比如|举例|如果|默认|以后|今后|除非|只有)|"
     r"(?:什么意思|如何使用|有什么区别|是怎么|怎么用|怎么[样做]|都检查了|检查了啥|几轮|多少遍|说的是|意思是|解释为什么|"
     r"了没有|是否通过|没有(?:工作|执行|自动|生效)|工作原理|审核结果|审核会(?:议|开)|已经做完|"
     r"是否[要需]|了吗|过吗|真的.*过|[吗么呢]$|有没有[做过跑])")
@@ -76,6 +78,13 @@ QUOTED = re.compile(r"(?ms)^[ \t]*>[^\n]*|\x60{3}.*?(?:\x60{3}|\Z)|\x60[^\x60\n]
                     r"“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|"
                     r'"[^"\n]*"|(?<!\w)\x27[^\x27\n]*\x27(?!\w)|《[^》]*》')
 WRAPPER = "<send_user_message_question_reply>"
+SELF_ACTION = r"(?:自[审检查评]|自我(?:检查|审查|复核)|自己(?:先|再)?(?:检查|复查|复核|审查|审核|校对))"
+TOOL_NAME = r"(?:\$?review-and-refine(?![a-z0-9_-])|交付自审|(?:自[审检查评]|审核|复核)\s*(?:技能|工具|skill))"
+SELF_REQUEST = re.compile(
+    r"^\$review-and-refine\b|(?:请用|使用|启用|调用|用|\buse\s+)\s*(?:新的?|新版|这个|一次|the\s+)?" + TOOL_NAME +
+    r"|(?:^|交付|交稿|改完|完成|请|先|再|并|需要|这次|本次|最多|至多|进行|做|前|后|你)\s*(?:一次|仔细|认真)?" + SELF_ACTION +
+    r"(?!\s*(?:的\s*)?(?:规则|约定|说明|文档|报告|流程|机制|技能|工具|skill|记录|结果|轮数|次数|清单|稿))" +
+    r"|" + SELF_ACTION + r"(?=一下(?:吧|吗)?$)|\b(?:please\s+)?self[- ]review\b(?!\s+(?:policy|rules?|skill|tool|report))")
 
 
 def number(word):
@@ -87,6 +96,12 @@ def number(word):
 
 
 def direct_answer(text):
+    # A user may select a round count and give the delivery instruction in one reply.
+    head, sep, rest = text.partition(",")
+    if (sep and re.fullmatch(r"(?:选\s*)?" + COUNT + r"\s*" + UNIT, head.strip())
+            and re.match(r"(?:直接|原样|先发|只做基础|仅做基础|跳过自审)", rest.lstrip())
+            and not QUANTITY.search(rest)):
+        text = head.strip()
     m = re.fullmatch(r"(?:选|就|按|选第|最多|上限|至多|这次选)?\s*(" + COUNT + r")\s*" + UNIT +
                      r"?(?:\s*[,、]?\s*(?:跳过自审|只做基础检查.*|不自审|就好|即可))?[.!。]?", text)
     if m:
@@ -122,7 +137,7 @@ def clauses(text):
     for sentence in re.split(r"(?<=[。!?;\n])|(?<=\.)\s+", text):
         parts = [x.strip() for x in re.split(r"[,;。!?\n]+", sentence) if x.strip()]
         for i, part in enumerate(parts):
-            if (ASK_AGAIN.search(part) or
+            if (ASK_AGAIN.search(part) or re.match(r"^(?:能不能|能否|能|可以|可不可以)\s*" + SELF_ACTION, part) or
                     (QUANTITY.search(part) and re.search(r"^(?:请|再帮我|用.*(?:审核|自审|自检|复核).{0,4}(?:技能|skill))", part)) or
                     (ASK_AGAIN.search(sentence) and QUANTITY.search(part) and REVIEW.search(part))):
                 part = part.rstrip("吗呢")
@@ -132,7 +147,10 @@ def clauses(text):
             part = re.split(r"(?=这次|本次|现在请)", part)[-1] if PAST.search(part) else part
             if REPORT.search(part) or re.search(r"(?:原话|例子|示例|原文|例句|样例|提示词|测试输入)(?:是|为|写着|:)\s*", part):
                 continue
-            if PAST.search(part) and not (OLD_OBJECT.search(part) and re.search(r"请|帮我|重新|再|给我|把", part)):
+            if re.search(r"(?:把|将)\s*" + SELF_ACTION + r"\s*(?:" + COUNT + r"\s*" + UNIT +
+                         r")?\s*(?:写入|写进|加到|加入|作为|当作)", part):
+                continue
+            if PAST.search(part) and not SKIP.fullmatch(part) and not (OLD_OBJECT.search(part) and re.search(r"请|帮我|重新|再|给我|把", part)):
                 continue
             yield part
 
@@ -157,7 +175,7 @@ def bound_count(part, positions):
         right = positions[cursor].start() if cursor < len(positions) else None
         if left >= 0:
             between = before[left:].strip()
-            if re.search(r"最近|过去|近|前|第|失败|登录|发布|重试|执行|打印|调用|访谈|会议|迭代|改稿|修改|运行测试", between):
+            if re.search(r"最近|过去|近|前|第|失败|登录|发布|重试|执行|打印|调用|访谈|会议|迭代|改稿|修改|运行测试|重发|转发|发给|发我|导出|生成", between):
                 continue
             if after and re.match(r"(?:发生|失败|成功|登录|发布|重试|运行|加载|调用|会议|记录|日志|访谈|提交|请求|操作|接口|报错|的)", after):
                 continue
@@ -165,6 +183,11 @@ def bound_count(part, positions):
             continue
         found.append(number(m[1]))
     return found
+
+
+def scope_text(prompt):
+    text = unicodedata.normalize("NFKC", prompt)
+    return "。".join(",".join(clauses(piece)) for piece in re.split(r"[。\n;!]+", text))
 
 
 def interpret(prompt, waiting=False):
@@ -175,22 +198,45 @@ def interpret(prompt, waiting=False):
     if text.startswith(WRAPPER):
         n = user_answer(text)
         return Request(limit=n, answer=n is not None)
-    text = unicodedata.normalize("NFKC", QUOTED.sub(" ", text)).strip().lower()
+    if text.startswith("# Files mentioned by the user:") and "## My request:" in text:
+        text = text.split("## My request:", 1)[1].strip()
+    if text.startswith(("<", "# AGENTS.md instructions")):
+        return Request()
+    def strip_quote(m):
+        name = m[0][1:-1].strip().lower()
+        if re.fullmatch(TOOL_NAME, name) and re.search(r"(?:用|启用|使用|调用|通过|use)\s*$", text[:m.start()], re.I):
+            return name
+        return " "
+    original = unicodedata.normalize("NFKC", text)
+    text = unicodedata.normalize("NFKC", QUOTED.sub(strip_quote, text)).strip().lower()
     # An example used to test the trigger is data, not a second instruction.
     text = re.sub(r"(?:测试输入|测试样例|原话|原文|例句|举例|例如|示例|比如|样例)\s*[:：][^。;!?\n]*", " ", text)
-    if not text or READ_ONLY.search(text):
-        return Request()
     if waiting:
         n = direct_answer(text)
         if n is not None:
             return Request(limit=n, answer=True)
+    if not text or (READ_ONLY.search(text) and not re.search(r"(?:用|调用|启用|use)\s*" + TOOL_NAME, text)):
+        return Request()
     parts = list(clauses(text))
     # A spoken correction can name the architecture before the action. It is still a drawing task.
-    diagram = any(draws_diagram(p) for p in parts)
+    diagram = any(draws_diagram(p) or (re.search(r"思维导图|流程图|时序图|架构图|脑图|流转图|flowchart|mind map", p)
+                  and re.search(r"检查|看一下|复查|审查|核对|自审|评审|review", p)
+                  and not re.search(r"不要|不用|不必|无需|标题|字号|字体|颜色|配色|线宽", p)) for p in parts)
     creation = diagram or any(CREATE.search(p) for p in parts)
-    review = uncertain = peer = False
+    review = opted_in = uncertain = peer = False
     options, caps = [], []
     for p in parts:
+        # Mentioning or changing a skill, or repeating one local check, is not invoking it.
+        invoke = re.search(r"(?:用|启用|调用|通过|use)\s*(?:(?:新|新版|新的|这个|the)\s*)?" + TOOL_NAME, p)
+        if invoke and re.match(r"的(?:规则|文档|参考|说明|触发|配置|例子)", p[invoke.end():]):
+            continue
+        if not invoke and re.search(r"交付自审|自审\s*(?:技能|skill)|review-and-refine", p):
+            if re.search(r"(?:修改|检查|优化|调整|完善|查看|打开|介绍|修复|更新|同步|删除|发布|安装|配置|帮我改|把).{0,12}(?:交付自审|自审\s*(?:技能|skill)|review-and-refine)|"
+                         r"交付自审(?:的|技能|skill|规则|怎么|有|还|需要)", p):
+                continue
+        if not invoke and not re.search(r"自审|自查|自检|自己|复审|审核技能|self[- ]review", p):
+            if local_check(p, creation):
+                continue
         # A run explicitly requested on the deliverable belongs to the current review.
         # A model/test job, its retry count, and a quoted or historical request do not.
         run = RUN_ON_OUTPUT.search(p)
@@ -206,12 +252,22 @@ def interpret(prompt, waiting=False):
             review = True
             options.append(0)
             continue
+        if re.search(r"(?:不要|别|不)跳过自[审检]", p):
+            opted_in = review = True
+            continue
         # Scope negation to the action, and preserve a separate peer obligation.
         if re.search(r"(?:请勿|不要|禁止|不必|别|不再|不用|不能|取消|暂不|无需|不需要).{0,8}(?:审|查|核|自检|校对|验收|把关|过[个上]?[0-9一二两三四五])", p):
             continue
+        asks_for_review = bool(invoke or SELF_REQUEST.search(p))
+        opted_in |= asks_for_review
         independent = bool(PEER.search(p))
         peer |= independent
-        hits = list(REVIEW.finditer(p))
+        # A request to resend a review report or edit a skill describes the object, not an audit.
+        hits = [m for m in REVIEW.finditer(p) if asks_for_review or not re.match(
+            r"\s*(?:的\s*)?(?:文件|材料|报告|清单|规则|约定|意见|结果|记录|流程|机制|技能|工具|skill)",
+            p[m.end():])]
+        if asks_for_review:
+            review = True
         if not hits and not independent:
             if review:
                 short = re.fullmatch(r"(?:来|做|跑|用|共|就)?\s*(" + COUNT + r")\s*" + UNIT +
@@ -239,8 +295,37 @@ def interpret(prompt, waiting=False):
         review = True
         uncertain |= bool(UNCLEAR.search(p))
         options.extend(counts)
-    if creation or review or waiting:
+    if review:
         options.extend(caps)
     limit = options[0] if len(options) == 1 and not uncertain else None
-    questions = diagram or ((creation or review) and any(HANDOFF.search(p) for p in parts))
-    return Request(creation or review, limit, waiting and not creation and limit is not None, peer, questions)
+    if not (opted_in or (review and limit is not None)):
+        return Request()
+    scope = scope_for(scope_text(original), diagram)
+    questions = diagram or bool(scope["sources"]) or any(HANDOFF.search(p) for p in parts)
+    return Request(True, limit, waiting and not creation and limit is not None, peer, questions, scope)
+
+
+def local_check(part, creation):
+    """A repeat count for a specific subtask isn't the budget for a whole review."""
+    if not re.search(r"(?:检查|核对|查验|复核|复查|校对|审核|验算|确认)", part):
+        return False
+    if re.search(r"有没有|有无|是否|(?:里|中|内)的|第.{1,5}[章节行列项段页]|"
+                 r"合计|总额|金额|漏页|页码|数字|错[别]?字|拼写|语法|格式|电话|日期|抬头|税额|总价|行号", part):
+        return True
+    if creation and re.search(r"(?:再|然后|之后|后)(?:重新)?检查\s*[一1]遍", part):
+        return True
+    # Preserve "再核对两遍" and references to a whole draft. A named subtask
+    # before or after the count (e.g. 核对两遍每个人的姓名) stays a normal check.
+    return bool(re.search(r"(?:检查|核对|复核|校对)", part) and QUANTITY.search(part)
+                and re.search(r"(?:这[份张个版次]|每[个行项张]|该).{1,24}的.{1,24}", part))
+
+
+def withdrawn(text):
+    """An unambiguous instruction to stop this review, including during a host turn."""
+    if not isinstance(text, str) or text.lstrip().startswith(("<", "# AGENTS.md")):
+        return False
+    text = unicodedata.normalize("NFKC", QUOTED.sub(" ", text)).strip().lower()
+    if re.fullmatch(r"(?:这次|改成)?\s*[0零]\s*轮[。.!]?", text):
+        return True
+    return any(SKIP.fullmatch(p) or re.fullmatch(r"(?:请|这次|本次)?(?:交付)?自[审检](?:改成|改为|选|最多)?\s*[0零]\s*轮", p)
+               for p in clauses(text))
